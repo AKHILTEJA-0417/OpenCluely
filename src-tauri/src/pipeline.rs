@@ -629,6 +629,21 @@ impl PipelineRuntime {
         }
     }
 
+    /// Captures the whole screen as a JPEG for the user to paste into an assistant site.
+    pub fn capture_image_for_assistant(&self, scale_factor: f64) -> Result<Vec<u8>, String> {
+        #[cfg(target_os = "windows")]
+        {
+            let frame = WindowsScreenGrabber::with_scale_and_origin(scale_factor, None)
+                .capture_screen(None)?;
+            encode_frame_jpeg(&frame, 1600, 88)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = scale_factor;
+            Err("Assistant screenshot capture is currently implemented on Windows".to_string())
+        }
+    }
+
     /// Reads an OS-dropped image or text file and converts it into a structured AI prompt payload.
     pub fn prepare_dropped_file_for_solve(
         &self,

@@ -1,3 +1,14 @@
+> [!NOTE]
+> **About this version** — a modified copy of [TechyCSR/OpenCluely](https://github.com/TechyCSR/OpenCluely) (MIT License). It adds:
+>
+> - **Claude and ChatGPT tabs** in the Answer & Chat window (`Chat | Claude | ChatGPT`). They are the official websites with your normal login, each with its own saved sign-in. No API keys and no API billing.
+> - **Snap → Claude:** Snap (or `Ctrl+Shift+S`) captures your screen and adds it to Claude's message box without taking you out of full screen. You review it and click send.
+> - **Number pad 1 / 2:** hide / show the whole HUD (Num Lock must be on).
+> - **Fix:** the Answer window could not be closed or hidden while a Claude/ChatGPT tab was open.
+>
+> **Download:** get the `*_x64-setup.exe` installer from this repo's **Releases** page.
+> If the app ever offers an **update**, that update comes from the original project and will remove these additions.
+
 <div align="center">
 
 # OpenCluely V2

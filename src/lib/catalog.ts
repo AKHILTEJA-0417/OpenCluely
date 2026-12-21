@@ -142,12 +142,14 @@ export interface ShortcutMeta {
 }
 
 export const GLOBAL_SHORTCUTS: readonly ShortcutMeta[] = [
-  { keys: 'Ctrl+Shift+S', action: 'Snap full screen & solve' },
+  { keys: 'Ctrl+Shift+S', action: 'Snap screen into Claude (you click send)' },
   { keys: 'Ctrl+Shift+A', action: 'Snip screen area & solve' },
   { keys: 'Ctrl+Shift+V', action: 'Hide / show OpenCluely' },
   { keys: 'Alt+A', action: 'Click through overlay toggle' },
   { keys: 'Alt+R', action: 'Start / stop voice listening' },
   { keys: 'Ctrl+Shift+C', action: 'Open Answer & Chat box' },
+  { keys: 'Num 1', action: 'Hide everything: pill and Answer box (number pad)' },
+  { keys: 'Num 2', action: 'Show pill and Answer box again (number pad)' },
   { keys: 'Ctrl+,', action: 'Open / close Settings' },
   { keys: 'Ctrl+Alt+Q', action: 'Hide everything & clear session' },
   { keys: 'Esc', action: 'Stop auto-typing or cancel snip' },

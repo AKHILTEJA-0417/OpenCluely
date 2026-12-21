@@ -183,19 +183,17 @@
 
     <!-- Capture Actions -->
     <div class="flex items-center gap-0.5 shrink-0">
+      <!-- Snap pastes the screen into Claude in the Answer window, so it needs no API key. -->
       <button
         type="button"
-        aria-disabled={Boolean(aiBlockedReason)}
         onclick={() => {
           collapseAllMenus();
           onSnap();
         }}
-        class="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium transition-colors {aiBlockedReason
-          ? 'opacity-50 text-rose-300/90 hover:bg-rose-500/15 cursor-not-allowed'
-          : 'hover:bg-white/10 text-slate-100 cursor-pointer'}"
-        title={aiBlockedReason ?? 'Snap screen & solve (Ctrl+Shift+S)'}
+        class="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium transition-colors hover:bg-white/10 text-slate-100 cursor-pointer"
+        title="Snap screen into Claude (Ctrl+Shift+S); you click send"
       >
-        <Camera class="w-3.5 h-3.5 {aiBlockedReason ? 'text-rose-400' : 'text-emerald-300'}" />
+        <Camera class="w-3.5 h-3.5 text-orange-300" />
         <span>Snap</span>
       </button>
 

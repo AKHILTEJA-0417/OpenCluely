@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import { writeText } from '@tauri-apps/plugin-clipboard-manager';
   import { createHudClient, defaultSettings } from './stores/app.svelte';
@@ -10,6 +10,8 @@
   import type {
     AppSettings,
     AppUpdateState,
+    AssistantBounds,
+    AssistantProvider,
     AudioSourceMode,
     CandidateProfile,
     CaptureRect,
@@ -63,6 +65,12 @@
   let profile = $state<CandidateProfile>({ resumeSummary: '', targetRole: '', jobDescription: '' });
   let listening = $state(false);
   let answerOpen = $state(false);
+  let activeAssistant = $state<AssistantProvider | null>(null);
+  let assistantBusy = $state(false);
+  let assistantNotice = $state<string | null>(null);
+  let answerDeck = $state<{ measureAssistantSlot: () => AssistantBounds | null } | null>(null);
+  // Bumped by every open/close, so a slow open that finishes after Close is undone.
+  let assistantRequest = 0;
   let chatSessions = $state<ChatSession[]>([
     {
       id: 'default-chat',
@@ -242,12 +250,122 @@
     }
   }
 
+  // Snap goes to Claude: capture the screen, open Claude in the Answer window and attach the
+  // screenshot to its message box. Nothing takes focus, so a full-screen app stays full
+  // screen. The user clicks send in Claude.
   async function handleSnapAction() {
     try {
-      await hud.captureAndSolve(undefined, undefined, false);
+      const image = await hud.captureAssistantScreenshot();
+      if (!answerOpen) {
+        answerOpen = true;
+        await hud.openAnswerDeck();
+      }
+      await hud.sendSnapToAssistant('claude', image);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       showDropFeedback(msg);
+    }
+  }
+
+  /** Attaches a screenshot to the open site's message box; the user clicks send. */
+  async function attachScreenshotToAssistant(provider: AssistantProvider, image: string) {
+    assistantNotice = 'Adding screenshot...';
+    try {
+      await hud.attachImageToAssistant(provider, image);
+      assistantNotice = 'Screenshot added. Click send in the site to get the answer.';
+    } catch (err) {
+      assistantNotice = null;
+      showDropFeedback(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // Toolbar button: capture the screen now and add it to the site that is open.
+  async function copyAssistantScreenshot() {
+    const provider = activeAssistant;
+    if (!provider) return;
+    assistantNotice = 'Capturing screen...';
+    let image: string;
+    try {
+      image = await hud.captureAssistantScreenshot();
+    } catch (err) {
+      assistantNotice = null;
+      showDropFeedback(err instanceof Error ? err.message : String(err));
+      return;
+    }
+    if (provider === activeAssistant) await attachScreenshotToAssistant(provider, image);
+  }
+
+  // Snap from the pill: open the site without focus, then attach the screenshot.
+  async function receiveSnapForAssistant(provider: AssistantProvider, image: string) {
+    if (activeAssistant !== provider) {
+      const opened = await showAssistantInChat(provider, false);
+      if (!opened) return;
+    }
+    await attachScreenshotToAssistant(provider, image);
+  }
+
+  // focus=false (Snap) never activates a window, so a full-screen app stays full screen.
+  async function showAssistantInChat(provider: AssistantProvider, focus = true): Promise<boolean> {
+    if (assistantBusy) return false;
+    if (activeAssistant === provider) {
+      if (focus) void hud.focusAssistantInChat(provider).catch(() => undefined);
+      return true;
+    }
+    const request = ++assistantRequest;
+    const previous = activeAssistant;
+    assistantBusy = true;
+    assistantNotice = null;
+    // Show the assistant toolbar and area first, then place the site exactly over that area.
+    activeAssistant = provider;
+    try {
+      await tick();
+      const bounds = answerDeck?.measureAssistantSlot();
+      if (!bounds) throw new Error('The assistant area is not ready yet. Try again.');
+      await hud.openAssistantInChat(provider, bounds, focus);
+      if (request !== assistantRequest) {
+        // Closed or switched while this was loading.
+        if (activeAssistant === null) await hud.hideAssistantsInChat().catch(() => undefined);
+        return false;
+      }
+      if (focus) {
+        // Stealth mode keeps the Answer window from taking keyboard focus; typing needs it.
+        await hud.setFocusUnlock('answer', true).catch(() => undefined);
+        await hud.focusAssistantInChat(provider).catch(() => undefined);
+      }
+      return true;
+    } catch (err) {
+      if (request === assistantRequest) activeAssistant = previous;
+      showDropFeedback(err instanceof Error ? err.message : String(err));
+      return false;
+    } finally {
+      if (request === assistantRequest) assistantBusy = false;
+    }
+  }
+
+  // Never blocked by a pending open, so the panel can always be closed.
+  async function returnToOpenCluelyChat() {
+    assistantRequest += 1;
+    assistantBusy = false;
+    assistantNotice = null;
+    try {
+      await hud.hideAssistantsInChat();
+      activeAssistant = null;
+      await hud.setFocusUnlock('answer', false).catch(() => undefined);
+    } catch (err) {
+      showDropFeedback(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  function updateAssistantBounds(bounds: AssistantBounds) {
+    if (activeAssistant) void hud.setAssistantBounds(bounds).catch(() => undefined);
+  }
+
+  async function navigateAssistant(action: 'back' | 'forward' | 'reload') {
+    if (!activeAssistant) return;
+    try {
+      await hud.navigateAssistantInChat(activeAssistant, action);
+    } catch (err) {
+      showDropFeedback(err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -322,6 +440,10 @@
   }
 
   onMount(() => {
+    if (surface === 'answer') {
+      // After a reload this page starts on OpenCluely chat, so no site may stay on top of it.
+      void hud.hideAssistantsInChat().catch(() => undefined);
+    }
     const onWindowFocus = () => {
       void refreshLiveReadiness();
     };
@@ -413,6 +535,11 @@
       }),
       hud.onTranscriptLine((line) => {
         liveTranscript = line;
+      }),
+      hud.onSnapToAssistant(({ provider, image }) => {
+        if (surface === 'answer') {
+          void receiveSnapForAssistant(provider, image);
+        }
       }),
       hud.onShortcutSnap(() => {
         if (surface === 'pill') {
@@ -609,6 +736,15 @@
 {:else if surface === 'answer'}
   <AnswerDeck
     {settings}
+    bind:this={answerDeck}
+    {activeAssistant}
+    {assistantBusy}
+    {assistantNotice}
+    onOpenAssistant={(provider) => void showAssistantInChat(provider)}
+    onReturnToChat={() => void returnToOpenCluelyChat()}
+    onNavigateAssistant={(action) => void navigateAssistant(action)}
+    onCopyAssistantScreenshot={() => void copyAssistantScreenshot()}
+    onAssistantBounds={updateAssistantBounds}
     sessions={chatSessions}
     activeSessionId={activeChatId}
     {entries}

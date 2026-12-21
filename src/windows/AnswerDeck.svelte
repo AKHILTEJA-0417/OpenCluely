@@ -1,7 +1,10 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import {
+    ArrowLeft,
+    ArrowRight,
     AlertCircle,
+    Camera,
     ChevronLeft,
     ChevronRight,
     Clipboard,
@@ -17,6 +20,7 @@
     Pause,
     Play,
     Plus,
+    RotateCw,
     Settings,
     Sparkles,
     Square,
@@ -27,10 +31,26 @@
   import { renderAssistantMarkdown } from '../lib/markdown';
   import { errorNeedsSettingsAction } from '../lib/readiness';
   import { stripReasoningTags } from '../lib/sanitizer';
-  import type { AnswerEntry, AppSettings, ChatSession, TranscriptLine, TyperStatusPayload } from '../lib/types';
+  import type {
+    AnswerEntry,
+    AppSettings,
+    AssistantBounds,
+    AssistantProvider,
+    ChatSession,
+    TranscriptLine,
+    TyperStatusPayload,
+  } from '../lib/types';
 
   interface Props {
     settings: AppSettings;
+    activeAssistant?: AssistantProvider | null;
+    assistantBusy?: boolean;
+    assistantNotice?: string | null;
+    onOpenAssistant?: (provider: AssistantProvider) => void;
+    onReturnToChat?: () => void;
+    onNavigateAssistant?: (action: 'back' | 'forward' | 'reload') => void;
+    onCopyAssistantScreenshot?: () => void;
+    onAssistantBounds?: (bounds: AssistantBounds) => void;
     sessions?: ChatSession[];
     activeSessionId?: string;
     entries: AnswerEntry[];
@@ -67,6 +87,14 @@
 
   let {
     settings,
+    activeAssistant = null,
+    assistantBusy = false,
+    assistantNotice = null,
+    onOpenAssistant,
+    onReturnToChat,
+    onNavigateAssistant,
+    onCopyAssistantScreenshot,
+    onAssistantBounds,
     sessions = [],
     activeSessionId = '',
     entries,
@@ -113,6 +141,29 @@
   let lastSnippetCount = 0;
   let lastFocusTick = 0;
   let lastPanicTick = 0;
+  let assistantSlot = $state<HTMLDivElement | null>(null);
+
+  const assistantName = $derived(activeAssistant === 'claude' ? 'Claude' : 'ChatGPT');
+
+  /** Where the assistant site should sit: the area under the header and assistant toolbar. */
+  export function measureAssistantSlot(): AssistantBounds | null {
+    if (!assistantSlot) return null;
+    const rect = assistantSlot.getBoundingClientRect();
+    if (rect.width < 1 || rect.height < 1) return null;
+    return { x: rect.left, y: rect.top, width: rect.width, height: rect.height };
+  }
+
+  // Window resizes and banners above the slot change its size; keep the site inside it.
+  $effect(() => {
+    const slot = assistantSlot;
+    if (!slot || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      const bounds = measureAssistantSlot();
+      if (bounds) onAssistantBounds?.(bounds);
+    });
+    observer.observe(slot);
+    return () => observer.disconnect();
+  });
 
   const effectiveSessions = $derived(
     sessions.length > 0
@@ -318,11 +369,41 @@
       onmousedown={handleDragRegionMouseDown}
       class="h-9 px-3 border-b border-white/10 bg-white/[0.03] flex items-center justify-between gap-2 shrink-0 select-none cursor-grab active:cursor-grabbing"
     >
-      <div class="flex items-center gap-2 min-w-0">
+      <div class="flex items-center gap-2 min-w-0 overflow-hidden">
         <GripHorizontal class="w-3.5 h-3.5 text-slate-500 shrink-0 pointer-events-none" />
         <Sparkles class="w-3.5 h-3.5 text-emerald-400 shrink-0 pointer-events-none" />
 
-        <div class="flex items-center gap-0.5 rounded-md border border-white/10 bg-black/30 px-1 py-0.5 shrink-0">
+        <div class="inline-flex items-center gap-0.5 rounded-md border border-white/10 bg-black/30 px-1 py-0.5 shrink-0" aria-label="Assistant tabs">
+          <button
+            type="button"
+            onclick={() => onReturnToChat?.()}
+            class="rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors {activeAssistant === null
+              ? 'bg-white/15 text-white'
+              : 'text-slate-400 hover:bg-white/10 hover:text-white'}"
+            title="Return to OpenCluely chat"
+          >Chat</button>
+          <button
+            type="button"
+            disabled={assistantBusy}
+            onclick={(event) => event.ctrlKey ? onOpenUrl?.('https://claude.ai') : onOpenAssistant?.('claude')}
+            class="rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors {activeAssistant === 'claude'
+              ? 'bg-orange-500/20 text-orange-200'
+              : 'text-slate-400 hover:bg-white/10 hover:text-orange-200'}"
+            title="Open Claude here. Ctrl-click opens claude.ai in your system browser."
+          >Claude</button>
+          <button
+            type="button"
+            disabled={assistantBusy}
+            onclick={(event) => event.ctrlKey ? onOpenUrl?.('https://chatgpt.com') : onOpenAssistant?.('chatgpt')}
+            class="rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors {activeAssistant === 'chatgpt'
+              ? 'bg-emerald-500/20 text-emerald-200'
+              : 'text-slate-400 hover:bg-white/10 hover:text-emerald-200'}"
+            title="Open ChatGPT here. Ctrl-click opens chatgpt.com in your system browser."
+          >ChatGPT</button>
+        </div>
+
+        {#if !activeAssistant}
+        <div class="flex items-center gap-0.5 rounded-md border border-white/10 bg-black/30 px-1 py-0.5 min-w-0">
           <button
             type="button"
             disabled={activeSessionIndex <= 0}
@@ -333,13 +414,13 @@
                 onSelectSession?.(prev.id);
               }
             }}
-            class="rounded p-0.5 text-slate-300 hover:bg-white/10 hover:text-white disabled:opacity-25 cursor-pointer"
+            class="rounded p-0.5 text-slate-300 hover:bg-white/10 hover:text-white disabled:opacity-25 cursor-pointer shrink-0"
             title="Previous saved chat"
           >
             <ChevronLeft class="w-3 h-3" />
           </button>
           <span
-            class="px-1.5 text-[10px] font-mono text-slate-200 max-w-[115px] truncate"
+            class="px-1.5 text-[10px] font-mono text-slate-200 max-w-[115px] min-w-0 truncate"
             title={`${activeChat?.title ?? 'Chat'} (${activeSessionIndex + 1} of ${effectiveSessions.length})`}
           >
             {activeSessionIndex + 1}/{effectiveSessions.length} · {activeChat?.title ?? 'Chat'}
@@ -354,15 +435,16 @@
                 onSelectSession?.(next.id);
               }
             }}
-            class="rounded p-0.5 text-slate-300 hover:bg-white/10 hover:text-white disabled:opacity-25 cursor-pointer"
+            class="rounded p-0.5 text-slate-300 hover:bg-white/10 hover:text-white disabled:opacity-25 cursor-pointer shrink-0"
             title="Next saved chat"
           >
             <ChevronRight class="w-3 h-3" />
           </button>
         </div>
+        {/if}
 
         <span class="text-[11px] font-medium truncate text-slate-400 pointer-events-none hidden sm:inline">
-          {#if latestEntry}
+          {#if latestEntry && !activeAssistant}
             {latestEntry.model ?? latestEntry.provider ?? 'Working...'}
             {#if latestEntry.latencyMs}
               <span class="font-mono"> · {latestEntry.latencyMs}ms</span>
@@ -375,6 +457,7 @@
       </div>
 
       <div class="flex items-center gap-1 shrink-0">
+        {#if !activeAssistant}
         {#if allCodeSnippets.length > 0}
           <button
             type="button"
@@ -406,6 +489,7 @@
             <Clipboard class="w-3.5 h-3.5" />
           {/if}
         </button>
+        {/if}
 
         {#if typerStatus.state === 'countdown' || typerStatus.state === 'typing' || typerStatus.state === 'paused' || typerStatus.state === 'tap'}
           <div class="flex items-center gap-0.5 rounded-md border px-1.5 py-0.5 {typerStatus.state === 'countdown'
@@ -463,7 +547,7 @@
               <Square class="w-3 h-3" />
             </button>
           </div>
-        {:else if activeSnippet}
+        {:else if activeSnippet && !activeAssistant}
           <button
             type="button"
             onclick={() => onAutoTypeText(activeSnippet.code)}
@@ -476,6 +560,7 @@
           </button>
         {/if}
 
+        {#if !activeAssistant}
         <button
           type="button"
           onclick={() => {
@@ -511,6 +596,7 @@
         >
           <Trash2 class="w-3.5 h-3.5" />
         </button>
+        {/if}
 
         <button
           type="button"
@@ -593,6 +679,39 @@
       </div>
     {/if}
 
+    {#if activeAssistant}
+      <!-- Assistant toolbar: its own row, so Close stays visible at any window width. -->
+      <div
+        class="h-8 px-2 border-b border-white/10 bg-black/40 flex items-center gap-1.5 shrink-0 select-none"
+        aria-label="{assistantName} controls"
+      >
+        <span class="text-[11px] font-semibold shrink-0 {activeAssistant === 'claude' ? 'text-orange-200' : 'text-emerald-200'}">{assistantName}</span>
+        <div class="inline-flex items-center gap-0.5 shrink-0">
+          <button type="button" onclick={() => onNavigateAssistant?.('back')} class="rounded p-1 text-slate-300 hover:bg-white/10 hover:text-white cursor-pointer" title="Back"><ArrowLeft class="w-3 h-3" /></button>
+          <button type="button" onclick={() => onNavigateAssistant?.('forward')} class="rounded p-1 text-slate-300 hover:bg-white/10 hover:text-white cursor-pointer" title="Forward"><ArrowRight class="w-3 h-3" /></button>
+          <button type="button" onclick={() => onNavigateAssistant?.('reload')} class="rounded p-1 text-slate-300 hover:bg-white/10 hover:text-white cursor-pointer" title="Reload"><RotateCw class="w-3 h-3" /></button>
+        </div>
+        <button
+          type="button"
+          onclick={() => onCopyAssistantScreenshot?.()}
+          class="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium text-slate-200 bg-white/[0.06] hover:bg-white/15 shrink-0 cursor-pointer"
+          title="Capture your screen and add it to {assistantName}'s message box (you click send)"
+        ><Camera class="w-3 h-3" /> Add screenshot</button>
+        <span class="min-w-0 truncate text-[10px] text-slate-400" title={assistantNotice ?? undefined}>
+          {assistantNotice ?? 'Snap or this button adds your screen here; you click send'}
+        </span>
+        <button
+          type="button"
+          onclick={() => onReturnToChat?.()}
+          class="ml-auto inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10px] font-semibold text-rose-100 bg-rose-500/20 hover:bg-rose-500/35 border border-rose-400/30 shrink-0 cursor-pointer"
+          title="Close {assistantName} and return to OpenCluely chat"
+        ><X class="w-3 h-3" /> Close</button>
+      </div>
+      <!-- The site's webview is placed exactly over this element (measured, not hard-coded). -->
+      <div bind:this={assistantSlot} class="flex-1 min-h-0 mx-1.5 mb-1.5 mt-1 rounded-md bg-black/20 flex items-center justify-center">
+        <span class="text-[11px] text-slate-500">{assistantBusy ? `Opening ${assistantName}...` : assistantName}</span>
+      </div>
+    {:else}
     <!-- Split Workspace: Main Session Thread (Left) + Extracted Code Snippets Sidebar (Right) -->
     <div class="flex-1 min-h-0 flex overflow-hidden">
       <!-- svelte-ignore a11y_click_events_have_key_events -->
@@ -841,5 +960,6 @@
         </div>
       </div>
     </div>
+    {/if}
   </div>
 </div>

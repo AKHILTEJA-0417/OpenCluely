@@ -1,7 +1,9 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
+import { emitTo, listen } from '@tauri-apps/api/event';
 import { getCurrentWebview, type DragDropEvent } from '@tauri-apps/api/webview';
 import type {
+  AssistantBounds,
+  AssistantProvider,
   AnswerInitPayload,
   AppSettings,
   AppUpdateState,
@@ -239,6 +241,36 @@ export function createHudClient() {
     },
     async openExternalUrl(url: string): Promise<void> {
       return invoke('open_external_url', { url });
+    },
+    /** focus=false opens the site without taking focus (keeps a full-screen app full screen). */
+    async openAssistantInChat(provider: AssistantProvider, bounds: AssistantBounds, focus = true): Promise<void> {
+      return invoke('open_assistant_in_chat', { provider, bounds, focus });
+    },
+    async hideAssistantsInChat(): Promise<void> {
+      return invoke('hide_assistants_in_chat');
+    },
+    async setAssistantBounds(bounds: AssistantBounds): Promise<void> {
+      return invoke('set_assistant_bounds', { bounds });
+    },
+    async focusAssistantInChat(provider: AssistantProvider): Promise<void> {
+      return invoke('focus_assistant_in_chat', { provider });
+    },
+    /** Adds a JPEG (base64) to the site's message box as an image. Needs no focus; never sends. */
+    async attachImageToAssistant(provider: AssistantProvider, imageBase64: string): Promise<void> {
+      return invoke('attach_image_to_assistant', { provider, imageBase64 });
+    },
+    /** Asks the Answer window to open a site and attach this screenshot to its message box. */
+    async sendSnapToAssistant(provider: AssistantProvider, image: string): Promise<void> {
+      return emitTo('answer', 'hud:snap-to-assistant', { provider, image });
+    },
+    onSnapToAssistant(cb: (snap: { provider: AssistantProvider; image: string }) => void) {
+      return listen<{ provider: AssistantProvider; image: string }>('hud:snap-to-assistant', (e) => cb(e.payload));
+    },
+    async navigateAssistantInChat(provider: AssistantProvider, action: 'back' | 'forward' | 'reload'): Promise<void> {
+      return invoke('navigate_assistant_in_chat', { provider, action });
+    },
+    async captureAssistantScreenshot(): Promise<string> {
+      return invoke<string>('capture_assistant_screenshot');
     },
     /** Model ids that the provider lists for the typed or stored key; throws with the reason. */
     async listProviderModels(

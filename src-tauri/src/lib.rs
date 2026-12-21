@@ -10,6 +10,7 @@ pub mod window_coordinator;
 
 use ai::providers::verify_provider_api_key;
 use ai::router::{StreamDelta, ai_routes_readiness_error};
+use base64::Engine;
 use config::chats::{
     ChatSession, ChatStore, StoredAnswerEntry, load_chats, now_ms, replay_prompt_text, save_chats,
 };
@@ -30,7 +31,10 @@ use stt::whisper::{
     DownloadControl, ModelDownloadProgress, WhisperModelSpec, download_file_atomic,
 };
 use tauri::ipc::Channel;
-use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl, WebviewWindow,
+    WindowEvent,
+};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tracing::{error, info, warn};
 use tracing_subscriber::prelude::*;
@@ -1315,6 +1319,306 @@ fn open_external_url(url: String) -> Result<(), String> {
     Ok(())
 }
 
+const ASSISTANT_WINDOW_LABELS: [&str; 2] = ["assistant-claude", "assistant-chatgpt"];
+
+/// Latest rectangle of the assistant area in the Answer window, in logical pixels relative to
+/// the window. The Answer page measures it and sends it on every layout change, so the site
+/// never covers the header or the assistant toolbar.
+static ASSISTANT_BOUNDS: Mutex<Option<AssistantBounds>> = Mutex::new(None);
+
+/// When each assistant page last finished loading (absent while it is loading), so a paste
+/// waits until the site's message box exists.
+static ASSISTANT_PAGE_LOADED: Mutex<Vec<(String, std::time::Instant)>> = Mutex::new(Vec::new());
+
+fn set_assistant_page_loaded(label: &str, loaded: bool) {
+    if let Ok(mut pages) = ASSISTANT_PAGE_LOADED.lock() {
+        pages.retain(|(l, _)| l != label);
+        if loaded {
+            pages.push((label.to_string(), std::time::Instant::now()));
+        }
+    }
+}
+
+fn assistant_page_loaded_at(label: &str) -> Option<std::time::Instant> {
+    ASSISTANT_PAGE_LOADED
+        .lock()
+        .ok()
+        .and_then(|pages| pages.iter().find(|(l, _)| l == label).map(|(_, t)| *t))
+}
+
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+struct AssistantBounds {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+fn assistant_window_label(provider: &str) -> Result<(&'static str, &'static str), String> {
+    match provider {
+        "claude" => Ok(("assistant-claude", "https://claude.ai")),
+        "chatgpt" => Ok(("assistant-chatgpt", "https://chatgpt.com")),
+        _ => Err("Unknown assistant".to_string()),
+    }
+}
+
+/// Hides every assistant window except `keep`. Tries all of them even if one fails, so a
+/// single error cannot leave a site covering the OpenCluely chat.
+fn hide_assistant_windows(app: &AppHandle, keep: Option<&str>) -> Result<(), String> {
+    let mut first_error = None;
+    for label in ASSISTANT_WINDOW_LABELS {
+        if Some(label) == keep {
+            continue;
+        }
+        if let Some(win) = app.get_webview_window(label)
+            && let Err(e) = win.hide()
+        {
+            first_error.get_or_insert(format!("Could not hide {label}: {e}"));
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+fn place_assistant_window(win: &WebviewWindow, bounds: AssistantBounds) {
+    // The window is a Win32 child of the Answer window, so the position is relative to it.
+    let _ = win.set_position(LogicalPosition::new(bounds.x.max(0.0), bounds.y.max(0.0)));
+    let _ = win.set_size(LogicalSize::new(bounds.width.max(1.0), bounds.height.max(1.0)));
+}
+
+fn apply_assistant_bounds(app: &AppHandle) {
+    let Some(bounds) = ASSISTANT_BOUNDS.lock().ok().and_then(|b| *b) else {
+        return;
+    };
+    for label in ASSISTANT_WINDOW_LABELS {
+        if let Some(win) = app.get_webview_window(label) {
+            place_assistant_window(&win, bounds);
+        }
+    }
+}
+
+/// Puts the site above the Answer page's own webview inside the Answer window.
+#[cfg(target_os = "windows")]
+fn raise_assistant_window(win: &WebviewWindow) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HWND_TOP, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+    };
+    if let Ok(raw) = win.hwnd() {
+        unsafe {
+            let _ = SetWindowPos(
+                HWND(raw.0),
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            );
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn raise_assistant_window(_win: &WebviewWindow) {}
+
+/// Shows the site without activating anything, so a full-screen app stays full screen.
+#[cfg(target_os = "windows")]
+fn show_assistant_window(win: &WebviewWindow) -> Result<(), String> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNA, ShowWindow};
+    let raw = win.hwnd().map_err(|e| e.to_string())?;
+    unsafe {
+        let _ = ShowWindow(HWND(raw.0), SW_SHOWNA);
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn show_assistant_window(win: &WebviewWindow) -> Result<(), String> {
+    win.show().map_err(|e| e.to_string())
+}
+
+// Each site is its own single-webview window created as a native child of the Answer window:
+// it moves, hides and clips with the Answer window, and the Answer window stays a plain
+// webview window, so every existing HUD operation on it (hide, show, drag, stealth) keeps
+// working. A second webview inside the Answer window itself breaks those lookups in Tauri.
+// The commands are async because creating a window from a synchronous command can deadlock
+// on Windows.
+#[tauri::command]
+async fn open_assistant_in_chat(
+    app: AppHandle,
+    provider: String,
+    bounds: AssistantBounds,
+    focus: Option<bool>,
+) -> Result<(), String> {
+    let (label, url) = assistant_window_label(&provider)?;
+    if let Ok(mut stored) = ASSISTANT_BOUNDS.lock() {
+        *stored = Some(bounds);
+    }
+    let win = if let Some(win) = app.get_webview_window(label) {
+        win
+    } else {
+        let answer = app.get_webview_window("answer").ok_or_else(|| {
+            "Open the Answer & Chat box before selecting an assistant".to_string()
+        })?;
+        // One profile folder per site, so Claude and ChatGPT keep separate sign-ins.
+        let mut data_dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
+        data_dir.push("assistant-sessions");
+        data_dir.push(&provider);
+        let builder = tauri::WebviewWindowBuilder::new(
+            &app,
+            label,
+            WebviewUrl::External(
+                url.parse()
+                    .map_err(|e| format!("Invalid assistant URL: {e}"))?,
+            ),
+        )
+        .title(if provider == "claude" { "Claude" } else { "ChatGPT" })
+        .decorations(false)
+        .resizable(false)
+        .skip_taskbar(true)
+        .shadow(false)
+        .focused(false)
+        .visible(false)
+        .position(bounds.x.max(0.0), bounds.y.max(0.0))
+        .inner_size(bounds.width.max(1.0), bounds.height.max(1.0))
+        .data_directory(data_dir)
+        .browser_accelerator_keys(true)
+        .on_page_load(|win, payload| {
+            let loaded = matches!(payload.event(), tauri::webview::PageLoadEvent::Finished);
+            set_assistant_page_loaded(win.label(), loaded);
+        });
+        #[cfg(target_os = "windows")]
+        let builder = builder.parent_raw(answer.hwnd().map_err(|e| e.to_string())?);
+        #[cfg(not(target_os = "windows"))]
+        let builder = builder.parent(&answer).map_err(|e| e.to_string())?;
+        builder
+            .build()
+            .map_err(|e| format!("Could not embed assistant in the chat box: {e}"))?
+    };
+    // Newer bounds may have arrived while the window was being created.
+    apply_assistant_bounds(&app);
+    show_assistant_window(&win)?;
+    raise_assistant_window(&win);
+    let _ = hide_assistant_windows(&app, Some(label));
+    // Snap opens the site without focus so it never pulls the user out of a full-screen app.
+    if focus.unwrap_or(true) {
+        let _ = win.as_ref().set_focus();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn hide_assistants_in_chat(app: AppHandle) -> Result<(), String> {
+    hide_assistant_windows(&app, None)
+}
+
+#[tauri::command]
+async fn set_assistant_bounds(app: AppHandle, bounds: AssistantBounds) -> Result<(), String> {
+    if let Ok(mut stored) = ASSISTANT_BOUNDS.lock() {
+        *stored = Some(bounds);
+    }
+    apply_assistant_bounds(&app);
+    Ok(())
+}
+
+#[tauri::command]
+async fn focus_assistant_in_chat(app: AppHandle, provider: String) -> Result<(), String> {
+    let (label, _) = assistant_window_label(&provider)?;
+    let win = app
+        .get_webview_window(label)
+        .ok_or_else(|| "Assistant view is not open".to_string())?;
+    win.as_ref().set_focus().map_err(|e| e.to_string())
+}
+
+/// Adds the screenshot to the site's message box as an image attachment, the same way a
+/// paste does, without a key press or window focus. It never sends the message.
+const ATTACH_IMAGE_JS: &str = r#"(() => {
+  const bin = atob(__IMAGE__);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const file = new File([bytes], 'screenshot-' + Date.now() + '.jpg', { type: 'image/jpeg' });
+  const data = new DataTransfer();
+  data.items.add(file);
+  const box = document.querySelector('div[contenteditable="true"], textarea, [role="textbox"]');
+  if (box) {
+    const paste = new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true });
+    if (!box.dispatchEvent(paste)) return;
+  }
+  const input = Array.from(document.querySelectorAll('input[type="file"]')).find(
+    (el) => !el.accept || el.accept.includes('image') || el.accept.includes('*')
+  );
+  if (input) {
+    input.files = data.files;
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+})();"#;
+
+#[tauri::command]
+async fn attach_image_to_assistant(
+    app: AppHandle,
+    provider: String,
+    image_base64: String,
+) -> Result<(), String> {
+    let (label, _) = assistant_window_label(&provider)?;
+    if image_base64.is_empty()
+        || !image_base64
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    {
+        return Err("Screenshot data is not valid".to_string());
+    }
+    let win = app
+        .get_webview_window(label)
+        .ok_or_else(|| "Assistant view is not open".to_string())?;
+    // Wait for the page, then give the site a moment to draw its message box.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let loaded_at = loop {
+        if let Some(at) = assistant_page_loaded_at(label) {
+            break at;
+        }
+        if std::time::Instant::now() > deadline {
+            return Err("The site is still loading. Click Add screenshot when it is ready.".to_string());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    };
+    let settle = std::time::Duration::from_millis(2000);
+    if loaded_at.elapsed() < settle {
+        tokio::time::sleep(settle - loaded_at.elapsed()).await;
+    }
+    let script = ATTACH_IMAGE_JS.replace("__IMAGE__", &format!("'{image_base64}'"));
+    win.eval(&script).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn navigate_assistant_in_chat(
+    app: AppHandle,
+    provider: String,
+    action: String,
+) -> Result<(), String> {
+    let (label, _) = assistant_window_label(&provider)?;
+    let win = app
+        .get_webview_window(label)
+        .ok_or_else(|| "Assistant view is not open".to_string())?;
+    let script = match action.as_str() {
+        "back" => "history.back()",
+        "forward" => "history.forward()",
+        "reload" => "location.reload()",
+        _ => return Err("Unknown navigation action".to_string()),
+    };
+    win.eval(script).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn capture_assistant_screenshot(app: AppHandle, state: State<AppState>) -> Result<String, String> {
+    let scale = app
+        .get_webview_window("pill")
+        .and_then(|w| w.scale_factor().ok())
+        .unwrap_or(1.0);
+    let jpeg = state.pipeline.capture_image_for_assistant(scale)?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(jpeg))
+}
+
 /// Model ids that the provider lists, for the model picker of a route. A key typed in the
 /// field is used before it is saved; otherwise the stored key.
 #[tauri::command]
@@ -1682,6 +1986,11 @@ fn register_global_shortcuts(app: &AppHandle) {
         ("Alt+R", "mic_toggle"),
         ("CommandOrControl+Shift+C", "chat_focus"),
         ("CommandOrControl+Comma", "settings"),
+        // Single number-pad keys for a keyboard where key combinations are unreliable:
+        // 1 hides the whole HUD (pill and Answer & Chat window), 2 shows both again. Hiding
+        // never closes anything, so an open Claude or ChatGPT tab stays loaded and signed in.
+        ("Numpad1", "hud_hide"),
+        ("Numpad2", "hud_show"),
     ];
 
     for (accelerator, action) in specs {
@@ -1725,6 +2034,21 @@ fn register_global_shortcuts(app: &AppHandle) {
                 }
                 "snap" => {
                     let _ = app_handle.emit("hud:shortcut-snap", ());
+                }
+                "hud_hide" | "hud_show" => {
+                    let show = action_name == "hud_show";
+                    let (stealth, gap) = state
+                        .settings
+                        .lock()
+                        .map(|s| (s.stealth.clone(), s.window_gap_px))
+                        .unwrap_or_default();
+                    // Only act when the state differs, so pressing a key twice is harmless.
+                    if state.coordinator.snapshot().hud_visible != show {
+                        let _ = state.coordinator.toggle_all_visibility(app_handle, &stealth);
+                    }
+                    if show {
+                        let _ = state.coordinator.open_answer_deck(app_handle, gap);
+                    }
                 }
                 "snip" => {
                     let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
@@ -1908,6 +2232,13 @@ pub fn run() {
             clear_app_logs,
             log_frontend_event,
             open_external_url,
+            open_assistant_in_chat,
+            hide_assistants_in_chat,
+            set_assistant_bounds,
+            focus_assistant_in_chat,
+            attach_image_to_assistant,
+            navigate_assistant_in_chat,
+            capture_assistant_screenshot,
             test_ai_route,
             get_candidate_profile,
             save_candidate_profile,

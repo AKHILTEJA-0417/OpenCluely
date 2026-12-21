@@ -1,5 +1,16 @@
 export type HudWindowLabel = 'pill' | 'answer' | 'snipper' | 'settings' | 'onboarding';
 
+/** Official websites that open as tabs inside the Answer & Chat window. */
+export type AssistantProvider = 'claude' | 'chatgpt';
+
+/** Assistant area inside the Answer window, in CSS pixels relative to the window. */
+export interface AssistantBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export type AudioSourceMode = 'mic' | 'loopback' | 'dual';
 
 export type LlmProviderId =
